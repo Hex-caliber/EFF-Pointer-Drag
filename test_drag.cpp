@@ -3,6 +3,13 @@
 #include <cstdio>
 using namespace EffDragMath;
 int main(){
+  auto normal=scaleForRig(false,1.5f,.04f,40.f);
+  assert(normal.scale==1 && normal.cap==.04f && normal.rate==40.f);
+  auto chen=scaleForRig(true,1.25f,.04f,40.f);
+  assert(std::abs(chen.cap-.05f)<1e-6f && chen.rate==32.f);
+  assert(scaleForRig(true,1.7f,.04f,40.f).cap<=.06f);
+  assert(scaleForRig(true,1.f,.04f,40.f).rate==40.f);
+  puts("PASS Chen scale, limits, restore and non-Chen isolation");
   V o{},d{0,0,1},hit{};
   float nearest=1000;
   assert(sphere(o,d,{.10f,0,3},.115f,nearest));
@@ -43,4 +50,3 @@ int main(){
   puts("PASS rebound, damping, convergence, frame independence");
   puts("PASS hit, nearest surface, miss, behind, plane, cap, release at 30/60/144 Hz");
 }
-

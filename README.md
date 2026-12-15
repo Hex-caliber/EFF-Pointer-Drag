@@ -1,21 +1,32 @@
 # EFF Pointer Drag
 
-[下载 Windows x64 版](https://github.com/lloyd309/EFF-Pointer-Drag/releases/latest) · [English](README_EN.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/lloyd309/EFF-Pointer-Drag/issues)
+[下载 Windows x64 版](https://github.com/Hex-caliber/EFF-Pointer-Drag/releases/latest) · [English](README_EN.md) · [更新记录](CHANGELOG.md) · [反馈问题](https://github.com/Hex-caliber/EFF-Pointer-Drag/issues)
 
 在《明日方舟：终末地》的 3D 角色展示页，用鼠标拖动已绑定的角色骨骼。松开鼠标后，模型按设定的速度和阻尼回到原位。
 
-**非官方实验版 v6.1.0 · 基于 [ssice-a/EFF](https://github.com/ssice-a/EFF) 2.0.27 · Windows x64**
+**非官方实验版 v6.1.3 · 基于 [ssice-a/EFF](https://github.com/ssice-a/EFF) 2.0.29 · Windows x64**
 
 本项目修改了 EFF 运行时。安装会替换 `plugin/eff.dll`。单独导入 mod.ini 无法提供鼠标交互。请先确认游戏规则并自行评估使用第三方运行时的风险。
 
 ## 安装和恢复
 
-1. 退出游戏，确认原有 EFF 2.0.27 可正常使用。将原来的 eff.dll 和旧版拖动配置备份到游戏目录外。
-2. 从 Releases 下载 **EFF-Pointer-Drag-v6.1.0-win-x64.zip**，将其中的 plugin 文件夹合并到游戏根目录。保留现有 eff.ini 和其他模组。
+1. 退出游戏，确认原有 EFF 2.0.29 可正常使用。将原来的 eff.dll 和旧版拖动配置备份到游戏目录外。
+2. 从 Releases 下载 **EFF-Pointer-Drag-v6.1.3-win-x64.zip**，将其中的 plugin 文件夹合并到游戏根目录。保留现有 eff.ini 和其他模组。
 3. 确认只有一份启用的 `id=EFF_Pointer_Drag`，配置应位于 `plugin/mods/EFF-Pointer-Drag/mod.ini`。请勿把整个运行时压缩包导入模组管理器。
-4. 在 EFF 面板选择 EFF-Pointer-Drag，打开作者面板并启用模型拖动。关闭面板，在光标可见时按住左键拖动角色胸前区域，再松开观察回弹。
+4. 在 EFF 面板选择 EFF-Pointer-Drag，打开作者面板并启用模型拖动。保持面板打开或关闭均可，在面板外光标可见时按住左键拖动角色胸前区域，再松开观察回弹。
 
 **恢复**　退出游戏，移出 EFF-Pointer-Drag 文件夹并还原备份的 DLL 和旧配置。更新 EFF 可能覆盖此功能，切勿混用不同版本的运行时。
+
+## 角色兼容性与已知限制
+
+**艾尔黛拉（Ardelia）当前测试的模型不支持局部拖动。** 检查该模型时只找到了可用于上身联动的脊柱骨，未匹配到插件需要的独立胸部骨骼。旧版尝试移动上胸骨，肩颈也会一起动。现在已取消这项回退，缺少匹配骨骼时会跳过该角色，自动预览也不会触发。
+
+其他干员或替换模型也可能出现相同情况。插件只移动已匹配的骨骼，不会生成骨骼或重做蒙皮。骨骼名称、层级不匹配，或网格没有对应的蒙皮权重，都可能导致没有可见效果。调大灵敏度或碰撞半径无法补齐这些条件。更换模型后，支持情况可能变化。
+
+- 只有某位干员无响应时，先在同一展示页用陈千语交叉测试。反馈问题时请注明干员、原版或 MOD 名称以及能否在其他角色复现。
+- 所有人都无响应时，先检查配套 DLL、模组开关和下方日志。单条 miss 只能说明这次没有命中。
+- 陈千语使用固定 **1.5 倍**强度，已移除专属滑块。其他角色继续使用通用设置。
+- 单角色展示页默认开启「调参时自动预览」。调整滑块可预览短暂的拖动和回弹，关闭预览后仍可在面板外手动拖动。碰撞半径请在模型边缘手动测试。
 
 ## 手感设置
 
@@ -29,12 +40,12 @@
 | 最大位移 | 0.038 | 降低可减轻穿模 |
 | 碰撞球半径 | 0.115 | 调大容易点中，也可能误触轮廓外部 |
 
-想减少晃动，可以先把阻尼调到 0.8，再降低松手惯性。命中优先使用网格，必要时使用骨骼碰撞球。角色骨架、服装和相机都会影响结果。艾尔黛拉的局部骨骼匹配失败时会尝试上胸联动，肩颈可能随动。此分支仍待游戏内确认。
+想减少晃动，可以先把阻尼调到 0.8，再降低松手惯性。命中优先使用网格，必要时使用骨骼碰撞球。角色骨架、服装和相机都会影响结果。
 
 ## 排错与开发
 
 在 plugin/eff_log.txt 搜索 POINTER-DRAG。press 表示收到按下，miss 表示未命中，hit 表示选择了骨骼，moved 表示写入后读到了位置变化。反馈时请注明角色、场景和版本，只贴脱敏后的相关行。
 
-仓库根目录展示修改过的运行时代码、配置和测试。完整编译源码及依赖见 **EFF-Pointer-Drag-v6.1.0-source.zip**。解压到空目录，在带 Windows SDK 的 VS 2022 x64 Native Tools 命令提示符中执行 `build.cmd`。脚本先测试命中、阻尼和多帧率回弹，再生成 `bin/eff.dll`。修改根目录的源码时，将对应的 .h 和 eiem_resource_entry.cpp 放入解压目录的 src 下再编译。
+仓库根目录展示修改过的运行时代码、配置和测试。请使用与此版本号一致的源码包。完整编译源码及依赖见 **EFF-Pointer-Drag-v6.1.3-source.zip**。解压到空目录，在带 Windows SDK 的 VS 2022 x64 Native Tools 命令提示符中执行 `build.cmd`。脚本先测试命中、阻尼和多帧率回弹，再生成 `bin/eff.dll`。修改根目录的源码时，将对应的 .h 和 eiem_resource_entry.cpp 放入解压目录的 src 下再编译。
 
-基于 [EFF](https://github.com/ssice-a/EFF) 修改，2026-12-14。变更包括输入采样、射线检测、骨骼绑定、弹簧回弹和可调面板。项目遵循 [AGPL-3.0](LICENSE)，第三方组件见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。本项目与上游维护者及游戏官方无隶属关系。
+基于 [EFF](https://github.com/ssice-a/EFF) 修改，2026-12-15。变更包括输入采样、射线检测、骨骼绑定、弹簧回弹和可调面板。项目遵循 [AGPL-3.0](LICENSE)，第三方组件见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。本项目与上游维护者及游戏官方无隶属关系。

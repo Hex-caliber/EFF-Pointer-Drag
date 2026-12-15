@@ -3,6 +3,11 @@
 #include <algorithm>
 #include <cmath>
 namespace EffDragMath {
+struct DragScale {float scale,cap,rate;};
+inline DragScale scaleForRig(bool chen,float amount,float cap,float rate){
+  const float k=chen?std::clamp(amount,1.f,1.5f):1.f;
+  return {k,std::min(cap*k,.06f),rate/k};
+}
 using V = std::array<float,3>;
 inline V add(V a,V b){return {a[0]+b[0],a[1]+b[1],a[2]+b[2]};}
 inline V sub(V a,V b){return {a[0]-b[0],a[1]-b[1],a[2]-b[2]};}

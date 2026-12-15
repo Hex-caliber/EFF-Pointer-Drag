@@ -1,7 +1,7 @@
 #pragma once
 #include "eff_drag_math.h"
 
-namespace RuntimePointerDrag {
+namespace Entry::RuntimePointerDrag {
 using namespace EffDragMath;
 using RuntimeShapes::Ref;
 using RuntimeShapes::Alive;
@@ -18,7 +18,7 @@ void SampleButtons(bool focused) noexcept {
   bool down=focused && ((GetAsyncKeyState(VK_LBUTTON)&0x8000) ||
                         (GetAsyncKeyState(VK_XBUTTON1)&0x8000));
   bool wasDown=buttonHeld.exchange(down);
-  if(!focused||RuntimeControls::panel.open.load()){
+  if(!focused||GetForegroundWindow()!=RuntimeControls::panel.gameWindow.load()){
     pressPending=false;
   }else if(down&&!wasDown){
     pressPending=true;
@@ -40,7 +40,7 @@ void Bind(void** assemblies,size_t count) noexcept {
       methods.pressed=Exact(input,"GetMouseButtonDown",{"System.Int32"},"System.Boolean",true);
       methods.cursor=Exact(input,"get_mousePosition",{},"UnityEngine.Vector3",true);
     }
-    Log("[POINTER-DRAG-v6.1] Unity held=%d pressed=%d cursor=%d",!!methods.held,!!methods.pressed,!!methods.cursor);
+    Log("[POINTER-DRAG-v6.1.3] Unity held=%d pressed=%d cursor=%d",!!methods.held,!!methods.pressed,!!methods.cursor);
     auto mesh=FindClass("UnityEngine","Mesh",assemblies,count);
     auto skin=FindClass("UnityEngine","SkinnedMeshRenderer",assemblies,count);
     auto tr=FindClass("UnityEngine","Transform",assemblies,count);
@@ -60,7 +60,7 @@ void Bind(void** assemblies,size_t count) noexcept {
     methods.inverse=Exact(tr,"get_worldToLocalMatrix",{},"UnityEngine.Matrix4x4",false);
     methods.ready=methods.ctor&&methods.bake&&methods.triangles&&methods.vertices&&
       methods.world&&methods.inverse&&methods.destroy&&il2cpp_object_new;
-    Log("[POINTER-DRAG-v6.1] mesh=%d ray=%d unproject=%d cameras=%d",int(methods.ready),int(Gizmo::rayReady),int(methods.screenToWorld!=nullptr),int(methods.allCameras!=nullptr));
+    Log("[POINTER-DRAG-v6.1.3] mesh=%d ray=%d unproject=%d cameras=%d",int(methods.ready),int(Gizmo::rayReady),int(methods.screenToWorld!=nullptr),int(methods.allCameras!=nullptr));
   } catch(...) { Log("[POINTER-DRAG] Unity picking API unavailable"); }
 }
 
@@ -123,7 +123,8 @@ struct Grab {
   Ref root, target, parent, camera;
   V anchor{}, normal{}, offset{}, velocity{}, baseline{}, written{};
   std::string package;
-  bool upper=false, applied=false, held=false, reported=false;
+  ULONGLONG previewStart=0;
+  bool applied=false, held=false, reported=false;
 } grab;
 
 void Undo(){
@@ -136,7 +137,7 @@ void Undo(){
 void Reset(){Undo();grab=Grab{};}
 
 bool Matches(const Binding& b){
-  return b.rule&&(b.rule->id=="RulePointerDragTargets"||b.rule->id=="RulePointerArdelia")&&
+  return b.targetLeafLower!="bip001_spine2"&&b.rule&&(b.rule->id=="RulePointerDragTargets"||b.rule->id=="RulePointerArdelia")&&
     (b.package=="EFF_Pointer_Drag"||b.package.rfind("EFF_Pointer_Drag_INSTANCE_",0)==0);
 }
 double Setting(const std::string& pkg,const char* key,double fallback){
@@ -163,11 +164,7 @@ bool Begin(void* cam,V origin,V dir,bool ui){
        !std::any_of(FullResourceReload::liveUIModels.begin(),FullResourceReload::liveUIModels.end(),
           [&](const auto& entry){return entry.second.root.Get()==root;}))continue;
     std::vector<std::pair<Binding*,V>> candidates;
-    const bool local=cache.character=="ardelia" && std::any_of(cache.bindings.begin(),cache.bindings.end(),[](const Binding& b){
-      return Matches(b)&&b.targetLeafLower!="bip001_spine2"&&Alive(b.target.Get())&&Alive(b.source.Get())&&!RuntimeBones::bones.count(b.target.Get())&&Setting(b.package,"$drag_enabled",0);
-    });
     for(auto& b:cache.bindings){
-      if(local&&b.rule&&b.rule->id=="RulePointerArdelia"&&b.targetLeafLower=="bip001_spine2")continue;
       if(!Matches(b)||!Alive(b.target.Get())||!Alive(b.source.Get())||
          RuntimeBones::bones.count(b.target.Get())||!Setting(b.package,"$drag_enabled",0))continue;
       V center=RuntimeBones::ReadWorldPos(b.target.Get(),RuntimeGlobalBonePoses::api.getPos);
@@ -196,13 +193,13 @@ bool Begin(void* cam,V origin,V dir,bool ui){
   if(!chosen && proxy && (ui || closest>=1000)){
     chosen=proxy;
     closest=proxyDepth;
-    Log("[POINTER-DRAG-v6.1] sphere gap=%.4f ui=%d",gap,ui);
+    Log("[POINTER-DRAG-v6.1.3] sphere gap=%.4f ui=%d",gap,ui);
   }
   if(!chosen){
-    if(approx)Log("[POINTER-DRAG-v6.1] near=%u gap=%.4f surface=%.4f",approx,gap,closest);
+    if(approx)Log("[POINTER-DRAG-v6.1.3] near=%u gap=%.4f surface=%.4f",approx,gap,closest);
     return false;
   }
-  grab.upper=chosen->targetLeafLower=="bip001_spine2";
+
   grab.root=chosen->root;
   grab.target=chosen->target;
   grab.parent=chosen->source;
@@ -273,10 +270,41 @@ bool Acquire(){
     if(Begin(cam,origin,dir,ui))return true;
     // A preview camera may be active before the UI registry is populated.
   }
-  Log("[POINTER-DRAG-v6.1] miss ui=%d cameras=%zu rays=%u roots=%zu",int(ui),cameras.size(),rays,RuntimeGlobalBonePoses::roots.size());
+  Log("[POINTER-DRAG-v6.1.3] miss ui=%d cameras=%zu rays=%u roots=%zu",int(ui),cameras.size(),rays,RuntimeGlobalBonePoses::roots.size());
   return false;
 }
 
+bool OverPanel(HWND panel){
+  if(!panel||!IsWindowVisible(panel))return false;
+  RECT r{}; POINT pt{};
+  return !GetCursorPos(&pt)||!GetWindowRect(panel,&r)||PtInRect(&r,pt);
+}
+
+bool Preview(const std::string& pkg,const std::string& key,ULONGLONG now){
+  if(!Setting(pkg,"$drag_enabled",0)||!Setting(pkg,"$drag_preview",1))return false;
+  Binding* target=nullptr;
+  for(auto& row:RuntimeGlobalBonePoses::roots){
+    auto& cache=row.second;
+    auto root=cache.root.Get();
+    if(!Alive(root)||!RuntimeShapes::ActiveInHierarchy(root))continue;
+    if(!std::any_of(FullResourceReload::liveUIModels.begin(),FullResourceReload::liveUIModels.end(),
+       [&](const auto& item){return item.second.root.Get()==root;}))continue;
+    if(key=="$drag_chen"&&cache.character!="chen")continue;
+    for(auto& b:cache.bindings){
+      if(b.package!=pkg||!Matches(b)||!Alive(b.target.Get())||!Alive(b.source.Get())||
+         RuntimeBones::bones.count(b.target.Get()))continue;
+      if(target&&target->root.Get()!=root)return false;
+      target=&b;
+      break;
+    }
+  }
+  if(!target)return false;
+  Reset();
+  grab.target=target->target;grab.root=target->root;grab.parent=target->source;
+  grab.package=pkg;grab.held=true;grab.previewStart=now;
+  Log("[POINTER-DRAG-v6.1.3] preview key=%s",key.c_str());
+  return true;
+}
 void Tick(int frame) noexcept {
   static int last=-1;
   static bool previous=false;
@@ -297,7 +325,7 @@ void Tick(int frame) noexcept {
         if(!unity&&methods.pressed)pressed=Scalar<unsigned char>(methods.pressed,nullptr,args)!=0;
       }catch(...){
         methods.held=nullptr;
-        Log("[POINTER-DRAG-v6.1] Unity input unavailable, using window input");
+        Log("[POINTER-DRAG-v6.1.3] Unity input unavailable, using window input");
       }
     }
     bool asyncHeld=focused&&((GetAsyncKeyState(VK_LBUTTON)&0x8000)||(GetAsyncKeyState(VK_XBUTTON1)&0x8000));
@@ -305,34 +333,47 @@ void Tick(int frame) noexcept {
     bool sampled=focused&&buttonHeld.load();
     bool down=unity||asyncHeld||queued||sampled;
     bool edge=!previous && (down||pending||pressed);
-    if(edge)Log("[POINTER-DRAG-v6.1] press unity=%d pressed=%d async=%d queue=%d sampled=%d pending=%d",unity,pressed,asyncHeld,queued,sampled,pending);
+    if(edge)Log("[POINTER-DRAG-v6.1.3] press unity=%d pressed=%d async=%d queue=%d sampled=%d pending=%d",unity,pressed,asyncHeld,queued,sampled,pending);
     previous=down;
     auto now=GetTickCount64();
     float dt=std::clamp(float(now-then)*.001f,.001f,.05f);
     then=now;
     static ULONGLONG heartbeat=0;
     if(now>=heartbeat){
-      Log("[POINTER-DRAG-v6.1] frame=%d roots=%zu window=%d focus=%d panel=%d down=%d unityAPI=%d",frame,RuntimeGlobalBonePoses::roots.size(),!!window,focused,int(RuntimeControls::panel.open.load()),down,!!methods.held);
+      Log("[POINTER-DRAG-v6.1.3] frame=%d roots=%zu routes=%zu bind=%d window=%d focus=%d panel=%d down=%d unityAPI=%d",frame,RuntimeGlobalBonePoses::roots.size(),RuntimeControls::globalBonePoses.size(),int(RuntimeControls::anyGlobalBonePoseRunsOutsideCustomAnim),!!window,focused,int(RuntimeControls::panel.open.load()),down,!!methods.held);
       heartbeat=now+30000;
     }
-    if(!edge&&!grab.target.handle)return;
+    auto panel=RuntimeControls::panel.window.load();
+    const bool opened=RuntimeControls::panel.open.load();
+    const bool panelFocus=opened&&panel&&GetForegroundWindow()==panel;
+    const bool uiMouse=opened&&(panelFocus||OverPanel(panel));
+    if(uiMouse){edge=false;down=false;}
+    std::string request;
+    request.swap(RuntimeControls::pointerPreviewPackage);
+    if(!edge&&!grab.target.handle&&request.empty())return;
     if(!methods.ready||(!Gizmo::rayReady&&!methods.screenToWorld)||!window||
-       GetForegroundWindow()!=window||RuntimeControls::panel.open||RuntimeControls::panel.modsHidden||
+       (!focused&&!panelFocus)||RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping||
        RuntimeControls::ProtectNativeAnimation()||!active.load()||!RuntimeGlobalBonePoses::api.getPos){
-      if(edge)Log("[POINTER-DRAG-v6.1] blocked focus=%d panel=%d hidden=%d story=%d active=%d",
+      if(edge)Log("[POINTER-DRAG-v6.1.3] blocked focus=%d panel=%d hidden=%d story=%d active=%d",
         int(window&&GetForegroundWindow()==window),int(RuntimeControls::panel.open.load()),
         int(RuntimeControls::panel.modsHidden.load()),int(RuntimeControls::ProtectNativeAnimation()),int(active.load()));
       Reset();return;
     }
+    if(grab.previewStart&&(!opened||!Setting(grab.package,"$drag_preview",1)))Reset();
     if(edge){
       Reset();
       if(!Acquire())return;
+    }else if(opened&&!request.empty()&&(!grab.target.handle||grab.previewStart)){
+      if(!grab.previewStart||now-grab.previewStart>=420)
+        Preview(request,RuntimeControls::pointerPreviewKey,now);
     }
-    auto cam=grab.camera.Get();
-    if(!Alive(cam)){Reset();return;}
     V origin{},dir{};
-    if(down){
-      if(!CursorRay(cam,origin,dir)){Reset();return;}
+    if(grab.previewStart){
+      down=now-grab.previewStart<115;
+    }else if(grab.target.handle){
+      auto cam=grab.camera.Get();
+      if(!Alive(cam)){Reset();return;}
+      if(down&&!CursorRay(cam,origin,dir)){Reset();return;}
     }
     if(!grab.target.handle)return;
     auto root=grab.root.Get(),tr=grab.target.Get(),parent=grab.parent.Get();
@@ -344,20 +385,26 @@ void Tick(int frame) noexcept {
        })||!Setting(grab.package,"$drag_enabled",0)){Reset();return;}
     Undo();
     float cap=Tune(grab.package,"$drag_limit",.038f,.005f,.04f);
-    if(grab.upper)cap=std::min(cap,.012f);
+    const bool chen=it->second.character=="chen";
+    const auto rig=scaleForRig(chen,chen?Tune(grab.package,"$drag_chen",1.25f,1.f,1.5f):1.f,cap,
+                               Tune(grab.package,"$drag_return",20,9,40));
+    cap=rig.cap;
     V goal{};
-    if(down&&grab.held){
+    if(grab.previewStart&&down){
+      float gain=Tune(grab.package,"$drag_gain",.8f,.1f,1.5f);
+      goal=V{0,std::min(cap,.024f*gain*rig.scale),0};
+    }else if(down&&grab.held){
       V hit{};
       if(!plane(origin,dir,grab.anchor,grab.normal,hit)){Reset();return;}
       float gain=float(Setting(grab.package,"$drag_gain",.8));
-      goal=limit(mul(transform(Scalar<Mat4>(methods.inverse,parent),sub(hit,grab.anchor),0),gain),cap);
+      goal=limit(mul(transform(Scalar<Mat4>(methods.inverse,parent),sub(hit,grab.anchor),0),gain*rig.scale),cap);
     }else if(grab.held){
       grab.held=false;
       grab.velocity=limit(mul(grab.velocity,Tune(grab.package,"$drag_inertia",.55f,0.f,1.f)),cap*12.f);
-      Log("[POINTER-DRAG] release distance=%.5f",length(grab.offset));
+      Log("[POINTER-DRAG] release distance=%.5f char=%s scale=%.2f",length(grab.offset),it->second.character.c_str(),rig.scale);
     }
     if(grab.held)spring(grab.offset,grab.velocity,goal,dt,Tune(grab.package,"$drag_follow",45,15,90));
-    else EffDragMath::release(grab.offset,grab.velocity,dt,Tune(grab.package,"$drag_return",20,9,40),Tune(grab.package,"$drag_damping",.56f,.25f,1.f));
+    else EffDragMath::release(grab.offset,grab.velocity,dt,rig.rate,Tune(grab.package,"$drag_damping",.56f,.25f,1.f));
     grab.offset=limit(grab.offset,cap);
     if(!grab.held&&length(grab.offset)<.00005f&&length(grab.velocity)<.001f){Reset();return;}
     grab.baseline=RuntimeBones::ReadLocalPos(tr);
@@ -367,7 +414,7 @@ void Tick(int frame) noexcept {
     if(!grab.reported&&length(grab.offset)>.001f){
       grab.reported=true;
       auto actual=RuntimeBones::ReadLocalPos(tr);
-      Log("[POINTER-DRAG-v6.1] moved=%.5f error=%.6f",length(sub(actual,grab.baseline)),length(sub(actual,grab.written)));
+      Log("[POINTER-DRAG-v6.1.3] moved=%.5f error=%.6f",length(sub(actual,grab.baseline)),length(sub(actual,grab.written)));
     }
   } catch(...) {
     try {Reset();} catch(...) {grab=Grab{};}
