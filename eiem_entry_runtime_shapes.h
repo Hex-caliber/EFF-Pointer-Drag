@@ -140,10 +140,12 @@ struct SwitchMaterialLease {
 };
 using MaterialSwitchOwner=std::shared_ptr<DemandLoadingProbe::Manifest>;
 using RequestSwitchMaterial=SwitchMaterialLease(*)(const MaterialSwitchOwner&,const std::string&,const std::string&,bool,bool);
+using IsSwitchMaterialWarmFn=bool(*)(const MaterialSwitchOwner&,const std::string&,const std::string&,bool,bool) noexcept;
 #endif
 std::atomic<uint64_t> switchLeaseReleaseRevision{0};
 MaterialSwitchOwner (*materialSwitchOwner)(uint64_t)=nullptr;
 RequestSwitchMaterial requestSwitchMaterial=nullptr;
+IsSwitchMaterialWarmFn isSwitchMaterialWarm=nullptr;
 struct Cached {
   Ref mesh;
   Geometry base;
@@ -189,7 +191,7 @@ struct Bound {
     uint64_t revision=~uint64_t(0);
     uint64_t controlsRevision=0;
     bool waiting=false;
-    bool slotBlocked=false,slotChanged=false;
+    bool slotBlocked=false,slotChanged=false,deferredForInactive=false;
     ULONGLONG failedAt=0;
   };
   std::shared_ptr<MaterialSwitch> materialSwitch;
@@ -203,7 +205,7 @@ struct Bound {
     uint64_t failedStateRev=~uint64_t(0);
     uint64_t failedControlsRev=~uint64_t(0);
     bool pendingTarget=false,settled=false,prevWantVisible=false;
-    bool scoped=false,waiting=false,slotChanged=false,holdingForSibling=false;
+    bool scoped=false,waiting=false,slotChanged=false,holdingForSibling=false,deferredForInactive=false;
     ULONGLONG failedAt=0;
   };
   std::shared_ptr<LazyMaterial> lazyMaterial;
@@ -267,9 +269,9 @@ std::unordered_map<void*,size_t> boundKeyIndex;
 std::unordered_map<std::string,std::vector<void*>> boundByPackage;
 std::unordered_map<void*,std::string> boundPackageOf;
 std::unordered_set<void*> shapeControlKeys;
-std::unordered_map<void*,uint64_t> shapeControlAppliedRev;
 std::unordered_set<void*> lazyActiveRenderers;
 std::unordered_set<void*> switchActiveRenderers;
+std::unordered_set<void*> deferredInactiveRenderers;
 size_t lazyBoundCount = 0;
 uint64_t lastApplyControlRev = ~uint64_t(0);
 uint64_t lastApplyValueRev = ~uint64_t(0);
@@ -510,8 +512,8 @@ void RetireRenderer(void* renderer, bool keepRetiredVisIntent) {
   if(found->second.lazyMaterial&&lazyBoundCount>0)--lazyBoundCount;
   lazyActiveRenderers.erase(renderer);
   switchActiveRenderers.erase(renderer);
+  deferredInactiveRenderers.erase(renderer);
   shapeControlKeys.erase(renderer);
-  shapeControlAppliedRev.erase(renderer);
   if(auto pi=boundPackageOf.find(renderer);pi!=boundPackageOf.end()){
     if(auto bpi=boundByPackage.find(pi->second);bpi!=boundByPackage.end()){
       auto& vec=bpi->second;
@@ -774,8 +776,8 @@ void Bind(void* renderer, void* mesh, const Spec& spec,uint64_t materialScope=0,
     boundPackageOf.emplace(renderer,spec.package);
     boundByPackage[spec.package].push_back(renderer);
   }
-  if(stored.shapeCompatible&&!spec.controls.empty()){shapeControlKeys.insert(renderer);shapeControlAppliedRev.erase(renderer);}
-  else {shapeControlKeys.erase(renderer);shapeControlAppliedRev.erase(renderer);}
+  if(stored.shapeCompatible&&!spec.controls.empty())shapeControlKeys.insert(renderer);
+  else shapeControlKeys.erase(renderer);
   if(stored.lazyMaterial)++lazyBoundCount;
   if(stored.tracksNativeEnabled||stored.materialSwitch||stored.lazyMaterial){
     RendererCompositor::SwitchAndPartLayer l0;
@@ -1192,6 +1194,20 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
       state.selectedPart=part;
     }
     const auto material=choice?controlOwners.at(spec.package)->parts.at(*choice).material:std::string{};
+    const bool warmCached=!choice||!isSwitchMaterialWarm||
+                          isSwitchMaterialWarm(state.owner,spec.package,material,spec.scopedMaterial,IsShadowsOnlyRenderer(renderer));
+    if(choice&&!binding.nativeEnabled&&!warmCached){
+      if(state.material!=material||!state.requested||state.requested->status!=SwitchMaterial::Ready){
+        state.deferredForInactive=true;
+        deferredInactiveRenderers.insert(renderer);
+        state.waiting=false;
+        state.revision=revision;
+        binding.authorVisible=false;
+        return;
+      }
+    }
+    state.deferredForInactive=false;
+    if(!binding.lazyMaterial||!binding.lazyMaterial->deferredForInactive)deferredInactiveRenderers.erase(renderer);
     if(state.material!=material||(choice&&!state.requested)||
        (state.requested&&state.requested->status==SwitchMaterial::Failed)){
       state.requested.reset();
@@ -1219,7 +1235,7 @@ void UpdateMaterialSwitch(void* renderer,Bound& binding,const Spec& spec) {
   const bool changing=state.selectedPart.empty()?bool(state.displayed):
     target&&(target!=state.displayed||state.selectedPart!=state.displayedPart);
   if(!changing){
-    if(slotChanged&&target&&target==state.displayed){
+    if(slotChanged&&target&&target==state.displayed&&!RendererCompositor::IsGameReplacingSlot0(renderer)){
       const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
       if(current!=target->object.Get()&&Alive(target->object.Get())){
         RendererCompositor::SetSwitchMaterial(renderer,state.original,target->object);
@@ -1332,6 +1348,20 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
     }
     if(lm.requested&&lm.requested->status==SwitchMaterial::Ready&&!Alive(lm.requested->object.Get()))
       lm.requested.reset();
+    // Skip cold async switch loads on disabled LOD1/2/3 renderers until Unity enables them;
+    // warm cached materials still bind immediately with zero I/O, and OnNativeEnabledChanged
+    // wakes deferred renderers with zero placeholder flash.
+    const bool warmCached=!isSwitchMaterialWarm||
+                          isSwitchMaterialWarm(lm.owner,spec.package,spec.material,spec.scopedMaterial,IsShadowsOnlyRenderer(renderer));
+    if(!binding.nativeEnabled&&!warmCached&&(!lm.requested||lm.requested->status!=SwitchMaterial::Ready||lm.material!=spec.material)){
+      lm.deferredForInactive=true;
+      deferredInactiveRenderers.insert(renderer);
+      lm.waiting=false;
+      binding.authorVisible=false;
+      return;
+    }
+    lm.deferredForInactive=false;
+    if(!binding.materialSwitch||!binding.materialSwitch->deferredForInactive)deferredInactiveRenderers.erase(renderer);
     const uint64_t curStateRev=StateRevision(spec.package);
     const bool isFailed=(lm.requested&&lm.requested->status==SwitchMaterial::Failed)||(!lm.requested&&lm.failedAt!=0);
     const ULONGLONG now=GetTickCount64();
@@ -1377,7 +1407,9 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
     if(lm.requested&&lm.requested->status==SwitchMaterial::Ready){
       void* mat=lm.requested->object.Get();
       if(Alive(mat)){
-        if(lm.displayed!=lm.requested||slotChanged){
+        const bool needApply=(lm.displayed!=lm.requested)||
+          (slotChanged&&!RendererCompositor::IsGameReplacingSlot0(renderer));
+        if(needApply){
           const auto current=RendererCompositor::UnwrappedBaseMaterial(renderer);
           if(!lm.displayed&&!lm.original.Get()&&Alive(current))lm.original=Ref::Make(current,false);
           if(current!=mat){
@@ -1406,6 +1438,8 @@ void UpdateLazyMaterial(void* renderer,Bound& binding,const Spec& spec) {
   // Hidden branch: zero-flicker sibling handoff — keep outgoing outfit visible for the
   // 1-4 frames while a sibling lazy outfit in the same model is asynchronously loading.
   lm.waiting=false;
+  lm.deferredForInactive=false;
+  if(!binding.materialSwitch||!binding.materialSwitch->deferredForInactive)deferredInactiveRenderers.erase(renderer);
   if(previous&&SiblingLazyWaiting(binding,spec.package)){
     lm.holdingForSibling=true;
     binding.authorVisible=true;
@@ -1485,6 +1519,20 @@ void OnNativeEnabledChanged(void* renderer,bool nativeRequest) noexcept {
       if(state.outgoingMaterial)StopSwitchOutgoing(state.outgoingRenderer.Get(),binding);
       RuntimeMaterials::RetireDissolve(renderer);
     }
+    if(nativeRequest&&binding.lazyMaterial&&binding.lazyMaterial->deferredForInactive){
+      binding.lazyMaterial->deferredForInactive=false;
+      binding.visibilityRevision=~uint64_t(0);
+      lazyActiveRenderers.insert(renderer);
+      anyLazyInFlight=true;
+    }
+    if(nativeRequest&&binding.materialSwitch&&binding.materialSwitch->deferredForInactive){
+      binding.materialSwitch->deferredForInactive=false;
+      binding.materialSwitch->revision=~uint64_t(0);
+      binding.visibilityRevision=~uint64_t(0);
+      switchActiveRenderers.insert(renderer);
+      anySwitchInFlight=true;
+    }
+    if(nativeRequest)deferredInactiveRenderers.erase(renderer);
     const auto* spec=SpecFor(binding);
     if(spec&&spec->visible&&nativeRequest&&binding.modelReady&&
        !binding.materialSwitch&&!binding.lazyMaterial){
@@ -1524,12 +1572,13 @@ bool LazyActive(const Bound& binding) noexcept {
   const bool displayedDead = lm.displayed && !Alive(lm.displayed->object.Get());
   const bool retryDue = lm.prevWantVisible && lm.failedAt != 0 && (GetTickCount64() - lm.failedAt >= 2000);
   return lm.waiting||lm.slotChanged||lm.holdingForSibling||displayedDead||retryDue||
+         (lm.deferredForInactive&&binding.nativeEnabled)||
          ((lm.displayed||reqPending)&&!binding.authorVisible);
 }
 bool SwitchRetryOrDead(const Bound& binding) noexcept {
   if(!binding.materialSwitch)return false;
   const auto& st=*binding.materialSwitch;
-  if(st.waiting||st.slotChanged)return true;
+  if(st.waiting||st.slotChanged||(st.deferredForInactive&&binding.nativeEnabled))return true;
   if(st.displayed&&!Alive(st.displayed->object.Get()))return true;
   if(!st.selectedPart.empty()&&st.failedAt!=0&&(GetTickCount64()-st.failedAt>=2000))return true;
   return false;
@@ -1538,6 +1587,7 @@ void ApplyVisibility(void* renderer,Bound& binding,const Spec& spec,bool onlyIfC
   if (!binding.tracksNativeEnabled || (!binding.modelReady&&!binding.animationCompanion&&!binding.materialSwitch&&!binding.lazyMaterial)) return;
   if(onlyIfChanged&&!SwitchRetryOrDead(binding)&&!LazyActive(binding)&&!VisibilityDirty(binding,spec))return;
   const auto first=binding.visibilityRevision==~uint64_t(0);
+  if(first)binding.nativeEnabled=RendererCompositor::ReadNativeEnabled(renderer);
   UpdateAuthorVisibility(renderer,binding,spec);
   const bool changed=WriteVisibility(renderer,binding);
   auto revIt=RuntimeControls::shapeStateRevisions.find(spec.package);
@@ -1577,15 +1627,35 @@ void RegisterRenderer(void* renderer,void* mesh,bool modelReady=true) {
     Bind(renderer,mesh,*spec,materialScope,outgoing,isLazyMaterial);
     auto& binding=bound.at(renderer);
     if(modelReady && !binding.modelReady) {
-      // Companions are already hidden during initialization. Their actual flag
-      // no longer reflects the game's last enabled request.
-      if(binding.tracksNativeEnabled&&!binding.animationCompanion&&!binding.materialSwitch&&!binding.lazyMaterial&&!binding.restoreNativeIntent)
-        binding.nativeEnabled=RendererCompositor::ReadNativeEnabled(renderer);
+      // Refresh live hardware enabled when EFF has not suppressed this renderer
+      // (covers preReadyBypass normal parts AND initially-disabled LazyMaterial/MaterialSwitch
+      // renderers activated by Unity C++ between MaterialController.Init and InitAll/RegisterModel).
+      if(binding.tracksNativeEnabled&&!binding.animationCompanion&&!binding.restoreNativeIntent){
+        const bool refreshed=RendererCompositor::RefreshNativeEnabledFromHardware(renderer);
+        binding.nativeEnabled=refreshed;
+        if(refreshed){
+          if(binding.lazyMaterial&&binding.lazyMaterial->deferredForInactive){
+            binding.lazyMaterial->deferredForInactive=false;
+            binding.visibilityRevision=~uint64_t(0);
+            lazyActiveRenderers.insert(renderer);
+            anyLazyInFlight=true;
+          }
+          if(binding.materialSwitch&&binding.materialSwitch->deferredForInactive){
+            binding.materialSwitch->deferredForInactive=false;
+            binding.materialSwitch->revision=~uint64_t(0);
+            binding.visibilityRevision=~uint64_t(0);
+            switchActiveRenderers.insert(renderer);
+            anySwitchInFlight=true;
+          }
+          deferredInactiveRenderers.erase(renderer);
+        }
+      }
       binding.restoreNativeIntent=false;
       binding.modelReady=true;
     }
     if(!alreadyBoundSame) ApplyVisibility(renderer,binding,*spec);
-    if(modelReady&&(!spec->skeleton.empty()||!spec->gameSkeleton.empty()||!spec->controls.empty()||!spec->sourceShapes.empty())&&!binding.bonesRegistered){
+    const bool hasModFace = RuntimeControls::modFaceRules.count(spec->package) != 0;
+    if(modelReady&&(!spec->skeleton.empty()||!spec->gameSkeleton.empty()||!spec->controls.empty()||!spec->sourceShapes.empty()||hasModFace)&&!binding.bonesRegistered){
       RuntimeBones::Register(renderer,*spec);binding.bonesRegistered=true;
     }
     if(modelReady&&!alreadyBoundSame) RuntimeMaterials::Register(renderer,mesh,*spec);
@@ -2094,8 +2164,6 @@ void ApplyOutputs(int frame) {
 #endif
         }
       }
-      auto revIt = RuntimeControls::shapeStateRevisions.find(spec->package);
-      shapeControlAppliedRev[renderer] = (revIt != RuntimeControls::shapeStateRevisions.end()) ? revIt->second : curValRev;
     }
   };
 
@@ -2117,7 +2185,6 @@ void ApplyOutputs(int frame) {
     // Keep shapeControlKeys in sync when controls revision changes
     if (curCtrlRev != lastApplyControlRev) {
       shapeControlKeys.clear();
-      shapeControlAppliedRev.clear();
       for (auto& [r, b] : bound) {
         const auto* sp = SpecFor(b);
         if (sp && b.shapeCompatible && !sp->controls.empty()) shapeControlKeys.insert(r);
@@ -2160,8 +2227,41 @@ void ApplyOutputs(int frame) {
     anySwitchInFlight = !switchActiveRenderers.empty() || nextSwitch;
     lastApplyValueRev = curValRev;
   } else {
-    // Steady-state O(inFlightLazySwitch + dirtyShapeControls + bound/64) fast path: ZERO full scan of bound renderers!
+    // Steady-state O(deferredInactive + inFlightLazySwitch + shapedRenderers) fast path:
+    // ZERO full scan of bound renderers!
     bool dummyL = false, dummyS = false;
+    // Wake deferred LazyMaterial / MaterialSwitch renderers if Unity C++ (LODGroup or native
+    // prefab activation) enabled them without calling managed Renderer.set_enabled(true).
+    if (!deferredInactiveRenderers.empty()) {
+      static thread_local std::vector<void*> defSnap;
+      defSnap.clear();
+      defSnap.reserve(deferredInactiveRenderers.size());
+      for (void* key : deferredInactiveRenderers) defSnap.push_back(key);
+      for (void* key : defSnap) {
+        auto it = bound.find(key);
+        if (it == bound.end()) { deferredInactiveRenderers.erase(key); continue; }
+        auto& b = it->second;
+        const bool isDefLazy = b.lazyMaterial && b.lazyMaterial->deferredForInactive;
+        const bool isDefSw = b.materialSwitch && b.materialSwitch->deferredForInactive;
+        if (!isDefLazy && !isDefSw) { deferredInactiveRenderers.erase(key); continue; }
+        if (b.renderer.Get() != key || !Alive(key)) { RetireRenderer(key); continue; }
+        if (RendererCompositor::RefreshNativeEnabledFromHardware(key)) {
+          b.nativeEnabled = true;
+          deferredInactiveRenderers.erase(key);
+          if (isDefLazy) {
+            b.lazyMaterial->deferredForInactive = false;
+            b.visibilityRevision = ~uint64_t(0);
+            lazyActiveRenderers.insert(key);
+          }
+          if (isDefSw) {
+            b.materialSwitch->deferredForInactive = false;
+            b.materialSwitch->revision = ~uint64_t(0);
+            b.visibilityRevision = ~uint64_t(0);
+            switchActiveRenderers.insert(key);
+          }
+        }
+      }
+    }
     if (!lazyActiveRenderers.empty() || !switchActiveRenderers.empty()) {
       static thread_local std::vector<void*> activeSnap;
       activeSnap.clear();
@@ -2186,18 +2286,12 @@ void ApplyOutputs(int frame) {
       anySwitchInFlight = false;
     }
     if (!shapeControlKeys.empty()) {
+      // Blendshape channels can be overwritten by Unity's Animator every frame;
+      // keep checking only the bound renderers that actually declare shape controls.
       static thread_local std::vector<void*> shapeSnap;
       shapeSnap.clear();
-      for (void* key : shapeControlKeys) {
-        auto it = bound.find(key);
-        if (it == bound.end()) continue;
-        const auto* sp = SpecFor(it->second);
-        if (!sp) continue;
-        auto rIt = RuntimeControls::shapeStateRevisions.find(sp->package);
-        const uint64_t pkgRev = (rIt != RuntimeControls::shapeStateRevisions.end()) ? rIt->second : curValRev;
-        auto aIt = shapeControlAppliedRev.find(key);
-        if (aIt == shapeControlAppliedRev.end() || aIt->second != pkgRev) shapeSnap.push_back(key);
-      }
+      shapeSnap.reserve(shapeControlKeys.size());
+      for (void* key : shapeControlKeys) shapeSnap.push_back(key);
       for (void* key : shapeSnap) processOne(key, false, dummyL, dummyS);
     }
   }
@@ -2297,6 +2391,14 @@ void Init(void* self, void* renderers, void* configs, void* custom, bool skip, v
     // Material controllers can initialize before BaseModelViewPart saves
     // Renderer enabled state. Complete-model callbacks activate filtering.
     RegisterRendererList(renderers,false);
+    // Hit-only: bind EntityRenderHelperMaterialController.RendererInfo references ONLY for
+    // Renderers already tracked by EFF so MaterialSwitch/LazyMaterial can sync sourceMaterials[0]
+    // and coexist natively with MeshMaterialController (_VFXInstance) & AddedMaterialController.
+    if (!bound.empty() || !RendererCompositor::Empty()) {
+      RendererCompositor::BindMaterialController(self, [](void* r) noexcept {
+        return bound.count(r) != 0;
+      });
+    }
   } catch(const std::exception& e) { Log("[SHAPE-RUNTIME-GAP] registration=%s",e.what()); }
 }
 void InstallOptional(void** assemblies,size_t count) {

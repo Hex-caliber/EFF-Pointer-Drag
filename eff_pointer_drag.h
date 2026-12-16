@@ -40,7 +40,7 @@ void Bind(void** assemblies,size_t count) noexcept {
       methods.pressed=Exact(input,"GetMouseButtonDown",{"System.Int32"},"System.Boolean",true);
       methods.cursor=Exact(input,"get_mousePosition",{},"UnityEngine.Vector3",true);
     }
-    Log("[POINTER-DRAG-v6.1.3] Unity held=%d pressed=%d cursor=%d",!!methods.held,!!methods.pressed,!!methods.cursor);
+    Log("[POINTER-DRAG-v6.1.4] Unity held=%d pressed=%d cursor=%d",!!methods.held,!!methods.pressed,!!methods.cursor);
     auto mesh=FindClass("UnityEngine","Mesh",assemblies,count);
     auto skin=FindClass("UnityEngine","SkinnedMeshRenderer",assemblies,count);
     auto tr=FindClass("UnityEngine","Transform",assemblies,count);
@@ -60,7 +60,7 @@ void Bind(void** assemblies,size_t count) noexcept {
     methods.inverse=Exact(tr,"get_worldToLocalMatrix",{},"UnityEngine.Matrix4x4",false);
     methods.ready=methods.ctor&&methods.bake&&methods.triangles&&methods.vertices&&
       methods.world&&methods.inverse&&methods.destroy&&il2cpp_object_new;
-    Log("[POINTER-DRAG-v6.1.3] mesh=%d ray=%d unproject=%d cameras=%d",int(methods.ready),int(Gizmo::rayReady),int(methods.screenToWorld!=nullptr),int(methods.allCameras!=nullptr));
+    Log("[POINTER-DRAG-v6.1.4] mesh=%d ray=%d unproject=%d cameras=%d",int(methods.ready),int(Gizmo::rayReady),int(methods.screenToWorld!=nullptr),int(methods.allCameras!=nullptr));
   } catch(...) { Log("[POINTER-DRAG] Unity picking API unavailable"); }
 }
 
@@ -193,10 +193,10 @@ bool Begin(void* cam,V origin,V dir,bool ui){
   if(!chosen && proxy && (ui || closest>=1000)){
     chosen=proxy;
     closest=proxyDepth;
-    Log("[POINTER-DRAG-v6.1.3] sphere gap=%.4f ui=%d",gap,ui);
+    Log("[POINTER-DRAG-v6.1.4] sphere gap=%.4f ui=%d",gap,ui);
   }
   if(!chosen){
-    if(approx)Log("[POINTER-DRAG-v6.1.3] near=%u gap=%.4f surface=%.4f",approx,gap,closest);
+    if(approx)Log("[POINTER-DRAG-v6.1.4] near=%u gap=%.4f surface=%.4f",approx,gap,closest);
     return false;
   }
 
@@ -220,7 +220,7 @@ bool CursorRay(void* cam,V& origin,V& dir){
   float x=0,y=0;
   bool over=false;
   if(!Alive(cam))return false;
-  if(methods.cursor && methods.held){
+  if(!RuntimeCamera::dragView.request && methods.cursor && methods.held){
     try{
       auto pt=Scalar<V>(methods.cursor);
       if(std::isfinite(pt[0])&&std::isfinite(pt[1])&&pt[0]>=0&&pt[1]>=0&&(pt[0]>0||pt[1]>0)){
@@ -270,7 +270,7 @@ bool Acquire(){
     if(Begin(cam,origin,dir,ui))return true;
     // A preview camera may be active before the UI registry is populated.
   }
-  Log("[POINTER-DRAG-v6.1.3] miss ui=%d cameras=%zu rays=%u roots=%zu",int(ui),cameras.size(),rays,RuntimeGlobalBonePoses::roots.size());
+  Log("[POINTER-DRAG-v6.1.4] miss ui=%d cameras=%zu rays=%u roots=%zu",int(ui),cameras.size(),rays,RuntimeGlobalBonePoses::roots.size());
   return false;
 }
 
@@ -302,8 +302,24 @@ bool Preview(const std::string& pkg,const std::string& key,ULONGLONG now){
   Reset();
   grab.target=target->target;grab.root=target->root;grab.parent=target->source;
   grab.package=pkg;grab.held=true;grab.previewStart=now;
-  Log("[POINTER-DRAG-v6.1.3] preview key=%s",key.c_str());
+  Log("[POINTER-DRAG-v6.1.4] preview key=%s",key.c_str());
   return true;
+}
+void UpdateWorldLock(HWND window,bool focused){
+  if(focused && RuntimeCamera::DragKeys() && RuntimeCamera::WorldViewAllowed()){
+    for(const auto& route:RuntimeControls::globalBonePoses){
+      if(!route.owner||!route.rule||route.rule->id!="RulePointerDragTargets")continue;
+      const auto& id=route.owner->id;
+      if(id!="EFF_Pointer_Drag"&&id.rfind("EFF_Pointer_Drag_INSTANCE_",0)!=0)continue;
+      if(!Setting(id,"$drag_enabled",0)||!Setting(id,"$world_camera_lock",1))continue;
+      auto& view=RuntimeCamera::dragView;
+      if(!view.request)view.scene=RuntimeStage::SceneTransitionRevision();
+      view.request=GetTickCount64();
+      Gizmo::GameInputInterceptor::Instance().SetDragCameraLock(window,true);
+      return;
+    }
+  }
+  if(RuntimeCamera::dragView.request)RuntimeCamera::EndDragView();
 }
 void Tick(int frame) noexcept {
   static int last=-1;
@@ -316,6 +332,9 @@ void Tick(int frame) noexcept {
 
     auto window=RuntimeControls::panel.gameWindow.load();
     bool focused=window&&GetForegroundWindow()==window;
+    const bool previouslyLocked=RuntimeCamera::dragView.request!=0;
+    UpdateWorldLock(window,focused);
+    if(previouslyLocked&&!RuntimeCamera::dragView.request&&grab.held&&!grab.previewStart)Reset();
     bool unity=false,pressed=false;
     if(focused&&methods.held){
       int button=0;
@@ -325,7 +344,7 @@ void Tick(int frame) noexcept {
         if(!unity&&methods.pressed)pressed=Scalar<unsigned char>(methods.pressed,nullptr,args)!=0;
       }catch(...){
         methods.held=nullptr;
-        Log("[POINTER-DRAG-v6.1.3] Unity input unavailable, using window input");
+        Log("[POINTER-DRAG-v6.1.4] Unity input unavailable, using window input");
       }
     }
     bool asyncHeld=focused&&((GetAsyncKeyState(VK_LBUTTON)&0x8000)||(GetAsyncKeyState(VK_XBUTTON1)&0x8000));
@@ -333,14 +352,14 @@ void Tick(int frame) noexcept {
     bool sampled=focused&&buttonHeld.load();
     bool down=unity||asyncHeld||queued||sampled;
     bool edge=!previous && (down||pending||pressed);
-    if(edge)Log("[POINTER-DRAG-v6.1.3] press unity=%d pressed=%d async=%d queue=%d sampled=%d pending=%d",unity,pressed,asyncHeld,queued,sampled,pending);
+    if(edge)Log("[POINTER-DRAG-v6.1.4] press unity=%d pressed=%d async=%d queue=%d sampled=%d pending=%d",unity,pressed,asyncHeld,queued,sampled,pending);
     previous=down;
     auto now=GetTickCount64();
     float dt=std::clamp(float(now-then)*.001f,.001f,.05f);
     then=now;
     static ULONGLONG heartbeat=0;
     if(now>=heartbeat){
-      Log("[POINTER-DRAG-v6.1.3] frame=%d roots=%zu routes=%zu bind=%d window=%d focus=%d panel=%d down=%d unityAPI=%d",frame,RuntimeGlobalBonePoses::roots.size(),RuntimeControls::globalBonePoses.size(),int(RuntimeControls::anyGlobalBonePoseRunsOutsideCustomAnim),!!window,focused,int(RuntimeControls::panel.open.load()),down,!!methods.held);
+      Log("[POINTER-DRAG-v6.1.4] frame=%d roots=%zu routes=%zu bind=%d window=%d focus=%d panel=%d down=%d unityAPI=%d",frame,RuntimeGlobalBonePoses::roots.size(),RuntimeControls::globalBonePoses.size(),int(RuntimeControls::anyGlobalBonePoseRunsOutsideCustomAnim),!!window,focused,int(RuntimeControls::panel.open.load()),down,!!methods.held);
       heartbeat=now+30000;
     }
     auto panel=RuntimeControls::panel.window.load();
@@ -354,7 +373,7 @@ void Tick(int frame) noexcept {
     if(!methods.ready||(!Gizmo::rayReady&&!methods.screenToWorld)||!window||
        (!focused&&!panelFocus)||RuntimeControls::panel.modsHidden||RuntimeControls::panel.stopping||
        RuntimeControls::ProtectNativeAnimation()||!active.load()||!RuntimeGlobalBonePoses::api.getPos){
-      if(edge)Log("[POINTER-DRAG-v6.1.3] blocked focus=%d panel=%d hidden=%d story=%d active=%d",
+      if(edge)Log("[POINTER-DRAG-v6.1.4] blocked focus=%d panel=%d hidden=%d story=%d active=%d",
         int(window&&GetForegroundWindow()==window),int(RuntimeControls::panel.open.load()),
         int(RuntimeControls::panel.modsHidden.load()),int(RuntimeControls::ProtectNativeAnimation()),int(active.load()));
       Reset();return;
@@ -414,9 +433,10 @@ void Tick(int frame) noexcept {
     if(!grab.reported&&length(grab.offset)>.001f){
       grab.reported=true;
       auto actual=RuntimeBones::ReadLocalPos(tr);
-      Log("[POINTER-DRAG-v6.1.3] moved=%.5f error=%.6f",length(sub(actual,grab.baseline)),length(sub(actual,grab.written)));
+      Log("[POINTER-DRAG-v6.1.4] moved=%.5f error=%.6f",length(sub(actual,grab.baseline)),length(sub(actual,grab.written)));
     }
   } catch(...) {
+    RuntimeCamera::EndDragView();
     try {Reset();} catch(...) {grab=Grab{};}
     Log("[POINTER-DRAG] cancelled after unavailable scene data");
   }
