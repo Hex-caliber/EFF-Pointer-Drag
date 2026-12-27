@@ -291,8 +291,23 @@ struct FaceRuleRoute {
   const EiemControlProgram::FaceRule* rule;
 };
 struct GlobalBonePoseRoute {
-  const Package* owner;
-  const EiemControlProgram::GlobalBonePoseRule* rule;
+  const Package* owner = nullptr;
+  const EiemControlProgram::GlobalBonePoseRule* rule = nullptr;
+  std::vector<std::string> scopedShortChars;
+  bool MatchesCharacter(const std::string& character) const noexcept {
+    if (!rule) return false;
+    if (!rule->global) {
+      if (scopedShortChars.empty()) return false;
+      const auto norm = EiemControlProgram::FaceRule::ShortCharacter(
+          EiemControlProgram::FaceRule::NormalizeCharacter(character));
+      if (norm.empty() ||
+          std::find(scopedShortChars.begin(), scopedShortChars.end(), norm) == scopedShortChars.end()) {
+        return false;
+      }
+    }
+    if (!rule->characters.empty()) return rule->MatchesCharacter(character);
+    return true;
+  }
 };
 #endif
 std::vector<ClothRoute> globalCloths;
@@ -306,6 +321,7 @@ bool anyGlobalBonePoseRunsOutsideCustomAnim=false;
 bool anyGlobalBonePoseAllCharsRunsOutsideCustomAnim=false;
 std::set<std::string> globalBonePoseOwners;
 uint64_t globalBonePoseRevision=0;
+uint64_t globalBonePoseNonCustomRevision=0;
 
 inline bool GlobalBonePoseRuleRunsOutsideCustomAnim(
     const GlobalBonePoseRoute& route,const EiemVariables& values) noexcept {
@@ -315,7 +331,7 @@ inline bool GlobalBonePoseRuleRunsOutsideCustomAnim(
   // pull and interact-targeted look_at are strictly on-demand via RuntimePointer::AnyInteractActive()
   // + ActiveInteractRoot() — NEVER force global polling or pre-binding of idle characters!
   if(rule.pullPose)return false;
-  if(rule.lookAtPose)return rule.lookAtPose->targetMouse;
+  if(rule.lookAtPose&&!rule.lookAtPose->targetMouse)return false;
   if(!rule.condition||rule.conditionUsesSource)return true;
   for(const auto& p:rule.parameters){
     if(EiemPointerInteract::IsPointerOrInteractToken(p))return true;
@@ -366,15 +382,29 @@ inline void ComputeGlobalBonePoseNonCustomFlags(
       const auto enabled=vals->find("$drag_enabled");
       if(enabled==vals->end() || enabled->second==0)continue;
     }else if(!vals||!GlobalBonePoseRuleRunsOutsideCustomAnim(route,*vals))continue;
-    outAny=true;
-    if(route.rule->characters.empty()){
-      outAllChars=true;
-    }else{
+    if(!route.rule->global){
+      bool anyMatched=false;
+      for(const auto& sc:route.scopedShortChars){
+        if(route.rule->characters.empty()||route.rule->MatchesCharacter(sc)){
+          outShortChars.insert(sc);
+          anyMatched=true;
+        }
+      }
+      if(anyMatched)outAny=true;
+    }else if(!route.rule->characters.empty()){
+      bool anyMatched=false;
       for(const auto& ch:route.rule->characters){
         const auto shortKey=EiemControlProgram::FaceRule::ShortCharacter(
             EiemControlProgram::FaceRule::NormalizeCharacter(ch));
-        if(!shortKey.empty())outShortChars.insert(shortKey);
+        if(!shortKey.empty()){
+          outShortChars.insert(shortKey);
+          anyMatched=true;
+        }
       }
+      if(anyMatched)outAny=true;
+    }else{
+      outAny=true;
+      outAllChars=true;
     }
   }
 }
@@ -410,6 +440,7 @@ bool hasInteractFaceRules=false;
 uint64_t faceRuleRevision=0;
 bool anyPointerConsumer=false;
 bool anyPointerUsesWheel=false;
+bool anyPointerUsesOverUi=false;
 bool anySpringConsumer=false;
 bool anyLookAtMouseConsumer=false;
 uint64_t lastMouseRevision=0;
@@ -561,6 +592,7 @@ struct State {
   bool hasInteractFaceRules=false;
   bool anyPointerConsumer=false;
   bool anyPointerUsesWheel=false;
+  bool anyPointerUsesOverUi=false;
   bool anySpringConsumer=false;
   bool anyLookAtMouseConsumer=false;
   std::string character;
@@ -642,6 +674,7 @@ void PreparePanel(State& state) {
   state.hasInteractFaceRules=false;
   state.anyPointerConsumer=false;
   state.anyPointerUsesWheel=false;
+  state.anyPointerUsesOverUi=false;
   state.anySpringConsumer=false;
   state.anyLookAtMouseConsumer=false;
   state.continuousChannels.clear();
@@ -655,6 +688,10 @@ void PreparePanel(State& state) {
       if(p.program->hasMouseFaceRules)state.hasMouseFaceRules=true;
       if(p.program->hasInteractFaceRules)state.hasInteractFaceRules=true;
       if(p.program->pointerInputs.count("mouse.wheel"))state.anyPointerUsesWheel=true;
+      if(p.program->pointerInputs.count("mouse.over_ui"))state.anyPointerUsesOverUi=true;
+      for(const auto& [_iid,idef]:p.program->interacts){
+        if(idef.usesMouseWheel)state.anyPointerUsesWheel=true;
+      }
       if(!p.program->springs.empty())state.anySpringConsumer=true;
       for(const auto& rule:p.program->surfaces){
         state.renderRules.surfaces.push_back({&p,&rule});
@@ -671,6 +708,7 @@ void PreparePanel(State& state) {
           if(rule.UsesInteract())state.renderRules.hasInteractRendererRules=true;
           state.anyPointerConsumer=true;
           if(rule.UsesMouseWheel())state.anyPointerUsesWheel=true;
+          if(rule.UsesMouseOverUi())state.anyPointerUsesOverUi=true;
         }
         if(rule.global)state.renderRules.hasGlobalRendererRules=true;
         else state.renderRules.hasModLocalRendererRules=true;
@@ -681,8 +719,25 @@ void PreparePanel(State& state) {
       }
       for(const auto& rule:p.program->globalCloths)state.globalCloths.push_back({&p,&rule});
       if(!p.program->globalCloths.empty())state.globalClothOwners.insert(p.id);
-      for(const auto& rule:p.program->globalBonePoses)state.globalBonePoses.push_back({&p,&rule});
-      if(!p.program->globalBonePoses.empty())state.globalBonePoseOwners.insert(p.id);
+      if(!p.program->globalBonePoses.empty()){
+        std::vector<std::string> pkgShortChars;
+        std::unordered_set<std::string> seenShortChars;
+        for(const auto& [ident,_part]:p.targetIndex){
+          const auto ch=EiemCharacterMods::Character(ident.path);
+          if(!ch.empty()){
+            const auto sc=EiemControlProgram::FaceRule::ShortCharacter(
+                EiemControlProgram::FaceRule::NormalizeCharacter(ch));
+            if(!sc.empty()&&seenShortChars.insert(sc).second)pkgShortChars.push_back(sc);
+          }
+        }
+        bool addedAnyBonePose=false;
+        for(const auto& rule:p.program->globalBonePoses){
+          if(!rule.global&&pkgShortChars.empty())continue;
+          state.globalBonePoses.push_back({&p,&rule,rule.global?std::vector<std::string>{}:pkgShortChars});
+          addedAnyBonePose=true;
+        }
+        if(addedAnyBonePose)state.globalBonePoseOwners.insert(p.id);
+      }
       for(const auto& rule:p.program->faceRules){
         if(rule.global)state.globalFaceRules.push_back({&p,&rule});
         else state.modFaceRules[p.id].push_back(&rule);
@@ -709,8 +764,9 @@ void PreparePanel(State& state) {
   std::stable_sort(state.globalCloths.begin(),state.globalCloths.end(),byPriority);
   const auto byBonePosePriority=[](const GlobalBonePoseRoute& a,const GlobalBonePoseRoute& b){
     if(a.rule->priority!=b.rule->priority)return a.rule->priority>b.rule->priority;
-    const bool aChar=!a.rule->characters.empty();
-    const bool bChar=!b.rule->characters.empty();
+    if(a.rule->global!=b.rule->global)return !a.rule->global;
+    const bool aChar=!a.rule->characters.empty()||!a.scopedShortChars.empty();
+    const bool bChar=!b.rule->characters.empty()||!b.scopedShortChars.empty();
     if(aChar!=bChar)return aChar>bChar;
     return a.rule->exactTarget>b.rule->exactTarget;
   };
@@ -718,21 +774,25 @@ void PreparePanel(State& state) {
   std::unordered_set<std::string> specificCharKeys;
   for(const auto& route:state.globalBonePoses){
     if(!route.rule)continue;
-    if(route.rule->characters.empty()){
-      state.globalBonePosesAllChars.push_back(route);
-    }else{
+    if(!route.rule->global){
+      for(const auto& sc:route.scopedShortChars){
+        if(route.rule->characters.empty()||route.rule->MatchesCharacter(sc))specificCharKeys.insert(sc);
+      }
+    }else if(!route.rule->characters.empty()){
       for(const auto& ch:route.rule->characters){
         const auto shortKey=EiemControlProgram::FaceRule::ShortCharacter(
             EiemControlProgram::FaceRule::NormalizeCharacter(ch));
         if(shortKey.empty())continue;
         specificCharKeys.insert(shortKey);
       }
+    }else{
+      state.globalBonePosesAllChars.push_back(route);
     }
   }
   for(const auto& shortKey:specificCharKeys){
     auto& bucket=state.globalBonePosesByShortChar[shortKey];
     for(const auto& route:state.globalBonePoses){
-      if(route.rule&&route.rule->MatchesCharacter(shortKey))bucket.push_back(route);
+      if(route.rule&&route.MatchesCharacter(shortKey))bucket.push_back(route);
     }
   }
   std::stable_sort(state.globalFaceRules.begin(),state.globalFaceRules.end(),byPriority);
@@ -1090,7 +1150,7 @@ State Prepare(const std::shared_ptr<const std::vector<Package>>& graph,const Eie
   Require(bool(graph),"runtime control graph unavailable");
   State state;state.graph=graph;state.disabledAppearanceMods=disabledAppearance;
   for (const auto& package:*graph) {
-    auto validateKey=[&](const EiemKeyChord& key){Require(!key.vk||(key.vk!=config.reload.vk&&key.vk!=config.gui.vk),"Mod shortcut overlaps a global shortcut: "+package.id);};
+    auto validateKey=[&](const EiemKeyChord& key){Require(!EiemShortcutOverlapsGlobal(key,config.reload)&&!EiemShortcutOverlapsGlobal(key,config.gui),"Mod shortcut overlaps a global shortcut: "+package.id);};
     for(const auto& key:package.bindings)validateKey(key.key);
     for(const auto& clip:package.shapeAnimations)validateKey(clip.second.key);
     if(package.program)
@@ -1344,10 +1404,12 @@ void Swap(State& state) noexcept {
   }
   anyPointerConsumer=state.anyPointerConsumer;
   anyPointerUsesWheel=state.anyPointerUsesWheel;
+  anyPointerUsesOverUi=state.anyPointerUsesOverUi;
   anySpringConsumer=state.anySpringConsumer;
   anyLookAtMouseConsumer=state.anyLookAtMouseConsumer;
   if(anyPointerUsesWheel)inputFeatures|=EiemShortcutInput::MouseWheel;
   EiemShortcutInput::modFeatures.store(inputFeatures,std::memory_order_relaxed);
+  std::set<std::string> restoredSpringPkgs;
   {
     std::map<std::string,std::map<std::string,std::pair<double,double>>> nextSprings;
     if(controlGraph)for(const auto& p:*controlGraph){
@@ -1359,12 +1421,22 @@ void Swap(State& state) noexcept {
           if(auto prevVar=prevPkg->second.find(sp.variable);prevVar!=prevPkg->second.end()){
             const double clamped=std::clamp(prevVar->second.first,sp.minimum,sp.maximum);
             pkgDst[sp.variable]={clamped,prevVar->second.second};
-            if(auto vIt=variables.find(p.id);vIt!=variables.end())vIt->second[sp.variable]=clamped;
+            if(auto vIt=variables.find(p.id);vIt!=variables.end()){
+              if(vIt->second[sp.variable]!=clamped){
+                vIt->second[sp.variable]=clamped;
+                restoredSpringPkgs.insert(p.id);
+              }
+            }
             continue;
           }
         }
         pkgDst[sp.variable]={sp.initial,0.0};
-        if(auto vIt=variables.find(p.id);vIt!=variables.end())vIt->second[sp.variable]=sp.initial;
+        if(auto vIt=variables.find(p.id);vIt!=variables.end()){
+          if(vIt->second[sp.variable]!=sp.initial){
+            vIt->second[sp.variable]=sp.initial;
+            restoredSpringPkgs.insert(p.id);
+          }
+        }
       }
     }
     springStates.swap(nextSprings);
@@ -1380,6 +1452,7 @@ void Swap(State& state) noexcept {
   anyGlobalBonePoseAllCharsRunsOutsideCustomAnim=state.anyGlobalBonePoseAllCharsRunsOutsideCustomAnim;
   globalBonePoseOwners.swap(state.globalBonePoseOwners);
   ++globalBonePoseRevision;
+  ++globalBonePoseNonCustomRevision;
   globalFaceRules.swap(state.globalFaceRules);
   modFaceRules.swap(state.modFaceRules);
   faceRuleOwners.swap(state.faceRuleOwners);
@@ -1419,7 +1492,7 @@ void Swap(State& state) noexcept {
   // variables equal those of the old graph.
   state.shapeStateRevisions.clear();
   for(auto& [id,version]:state.stateRevisions){version=valueRevision;state.shapeStateRevisions[id]=shapeValueRevision;}
-  for(auto& [id,version]:state.effectiveRevisions)version=valueRevision;
+  for(auto& [id,version]:state.effectiveRevisions)version=restoredSpringPkgs.count(id)?0:valueRevision;
   effectiveValues.swap(state.effective);stateRevisions.swap(state.stateRevisions);effectiveRevisions.swap(state.effectiveRevisions);shapeStateRevisions.swap(state.shapeStateRevisions);materialOnlyAnimPackages.swap(state.materialOnlyAnimPackages);controlOwners.swap(state.owners);programErrors.clear();effectiveErrors.swap(state.effectiveErrors);animationErrors.clear();faceRuleErrors.clear();panelSnapshotDirty=false;
   PublishVisibilitySnapshot();
   if(state.panelSnapshot){
@@ -1534,15 +1607,23 @@ void Capture(const std::set<std::string>& changed) {
   if(!changed.empty())PublishVisibilitySnapshot();
 }
 inline void RefreshGlobalBonePoseNonCustomFlags() noexcept {
+  bool nextAny=false,nextAll=false;
+  std::unordered_set<std::string> nextShort;
   ComputeGlobalBonePoseNonCustomFlags(
       globalBonePoses,
       [](const std::string& id)->const EiemVariables*{
         if(!variables.count(id))return nullptr;
         return &EffectiveValues(id);
       },
-      anyGlobalBonePoseRunsOutsideCustomAnim,
-      anyGlobalBonePoseAllCharsRunsOutsideCustomAnim,
-      globalBonePoseNonCustomShortChars);
+      nextAny,nextAll,nextShort);
+  if(nextAny!=anyGlobalBonePoseRunsOutsideCustomAnim||
+     nextAll!=anyGlobalBonePoseAllCharsRunsOutsideCustomAnim||
+     nextShort!=globalBonePoseNonCustomShortChars){
+    anyGlobalBonePoseRunsOutsideCustomAnim=nextAny;
+    anyGlobalBonePoseAllCharsRunsOutsideCustomAnim=nextAll;
+    globalBonePoseNonCustomShortChars.swap(nextShort);
+    ++globalBonePoseNonCustomRevision;
+  }
 }
 void ChangedMaterialAnimation(const std::string& package){
   stateRevisions[package]=++valueRevision;
@@ -2706,6 +2787,14 @@ void PanelCommands(bool focused,bool (*sample)(const EiemKeyChord&)=Down) {
   bool publish=false;std::set<std::string> changed;
   for(const auto& command:panel.Drain()) {
     using EiemControlPanel::Action;
+    if(command.action==Action::PerfAbStart||command.action==Action::PerfAbCancel||
+       command.action==Action::PerfCaptureBaseline||command.action==Action::PerfClearBaseline||
+       command.action==Action::PerfClearHitches||command.action==Action::PerfExportReport||
+       command.action==Action::PerfResetCounters||command.action==Action::TriggerReload||
+       command.action==Action::TriggerToggleMods){
+      RuntimePerf::HandleCommand(command.action);
+      continue;
+    }
     const bool scripted=command.action==Action::GuiRequests;
     const bool external=command.action==Action::ExternalInvoke||command.action==Action::ExternalValue;
     const bool uiInit=command.isInit;
@@ -3567,6 +3656,11 @@ void StepPointerAndSprings(double elapsed) noexcept {
       if(scalarChanged){
         shapeStateRevisions[p.id]=++shapeValueRevision;
         if(faceRuleOwners.count(p.id))++faceRuleRevision;
+        if(globalClothOwners.count(p.id))++globalClothRevision;
+        if(globalBonePoseOwners.count(p.id)){
+          ++globalBonePoseRevision;
+          RefreshGlobalBonePoseNonCustomFlags();
+        }
         if(renderRules.surfaceOwners.count(p.id))surfaceDirty=true;
         // Targeted per-package dirty invalidation: ONLY re-evaluate renderers matching rules owned by p.id
         // instead of scanning all 1,000+ scene renderers every frame on mouse/interact/spring motion!

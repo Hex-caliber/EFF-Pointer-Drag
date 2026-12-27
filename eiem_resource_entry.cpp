@@ -114,12 +114,16 @@ std::set<std::string> DisabledAppearanceMods(
 void PublishInstalledGeneration(std::shared_ptr<const InstalledGeneration>) noexcept;
 bool SharedDependencies(void*,uint64_t,void*,bool,bool&) noexcept;
 bool AppendSharedDependencies(void*,uint64_t,void*,bool,bool) noexcept;
+bool DependenciesAndAppendShared(void*,uint64_t,void*,bool,bool,bool) noexcept;
 void ForgetNativeDependencySelection(void*) noexcept;
 bool SharedVfsLoad(uint64_t,uint32_t,bool,void*&) noexcept;
 void Watchdog() noexcept;
 void PumpSharedRetirements() noexcept;
-void ObserveNativeMeshSource(void*,const std::string&) noexcept;
+void ObserveNativeMeshSource(void*,const std::string&,uint64_t = 0) noexcept;
 bool HasObservedMeshTargets() noexcept;
+bool IsProvenanceMissHash(uint64_t) noexcept;
+bool HasActiveTargets() noexcept;
+void FlushDeferredCaches(bool) noexcept;
 bool MayBeTrackedClearKey(uint64_t) noexcept;
 extern std::atomic<bool> sharedInputsEnabled;
 std::set<EiemDirectory::Identity> ProvenNativeMeshIdentities(void*);
@@ -694,11 +698,18 @@ void ApplyEntryHookBatch(){
   Log("[ENTRY-HOOK-BATCH] queued=%zu enabled=1 lookupMs=%.3f patchMs=%.3f applyMs=%.3f names=%s",queuedEntryHooks,
     entryHookLookupMs,entryHookPatchMs,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count(),names.c_str());
 }
+std::vector<std::filesystem::path> DiscoverModRoots(bool allowModJunctions) {
+  auto onSkip=[](const std::filesystem::path& entry,const char* reason){
+    Log("[MOD-JUNCTION-SKIP] entry=%s reason=%s",entry.filename().u8string().c_str(),reason?reason:"rejected");
+  };
+  return EiemComposedPackage::Roots(gameDirectory/"plugin/mods",true,allowModJunctions,
+      allowModJunctions?std::function<void(const std::filesystem::path&,const char*)>(onSkip):nullptr);
+}
 std::vector<std::filesystem::path> DiscoverModRoots() {
-  return EiemComposedPackage::Roots(gameDirectory/"plugin/mods",true);
+  return DiscoverModRoots(settings.Get().allowModJunctions);
 }
 bool InstalledAuthorsMatch(const std::vector<Package>& graph) {
- return EiemComposedPackage::Matches(gameDirectory/"plugin/mods",graph);
+ return EiemComposedPackage::Matches(gameDirectory/"plugin/mods",graph,settings.Get().allowModJunctions);
 }
 void LoadInitialPackages() {
   auto config=EiemEntrySettings::Read(gameDirectory);
@@ -1289,6 +1300,21 @@ bool IsSpawningStandIn() noexcept;
 bool IsInLoadingOrTransition() noexcept;
 uint64_t SceneTransitionRevision() noexcept;
 }
+#if !defined(EIEM_SPLIT_TU_BUILD)
+namespace RuntimePerf {
+bool IsSampling() noexcept;
+void ResetIfActive() noexcept;
+void BeginFrame(int frame, int64_t nowQpc, int64_t freq) noexcept;
+void AddBucketTicks(EiemPerf::Bucket bucket, int64_t ticks) noexcept;
+void EndFrame(int frame, int64_t nowQpc, bool modsHidden, bool inLoading, bool videoCg) noexcept;
+void RecordDemandLoad(uint64_t bundleHash, const std::string& modsSummary, double prepareMs,
+                      size_t openedHeaders, size_t preparedInputs, size_t materials,
+                      double headerReadMs = 0.0, double materialBuildMs = 0.0,
+                      double texturePrepMs = 0.0) noexcept;
+void HandleCommand(EiemControlPanel::Action action) noexcept;
+void PollSystemMemoryOffMainThread(bool force = false) noexcept;
+}
+#endif
 #ifndef EIEM_ENTRY_RELEASE_KIND_DEFINED
 enum class ReleaseKind : uint8_t {
   PartRelease,       // BaseModelViewPart / ComplexModelViewPart.ReleaseModel
@@ -1367,6 +1393,7 @@ namespace Entry {
 #include "eff_pointer_drag.h"
 #include "eiem_entry_story.h"
 #include "eiem_entry_character_surface.h"
+#include "eiem_entry_perf_monitor.h"
 #endif
 namespace Entry {
 size_t NotifyOwnerReleasing(void* root, ReleaseKind kind) noexcept {
@@ -1992,6 +2019,7 @@ DWORD StartImpl() {
       // Keep the request on disk before the worker can enter Win32 or D3D.
       Log("[CONTROL-PANEL-REQUEST] requestedOpen=%d vk=%u modifiers=%u",int(open),gui.vk,gui.modifiers);
       RuntimeControls::panel.open=open;
+      RuntimeControls::panel.WakeUi();
     }
     if(!active) RuntimeControls::panel.Close();
     auto shortcut=config.reload;
@@ -2032,6 +2060,7 @@ DWORD StartImpl() {
       Observe([&]{LoadingObservation::Counters();});
     }
 #endif
+    RuntimePerf::PollSystemMemoryOffMainThread();
     RuntimeControls::preferences.Flush(Log);
     EiemLoadPerformance::Flush();
     if (runtimeLogging.load(std::memory_order_relaxed)) WriteLogBatch();
@@ -2195,6 +2224,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     EiemAudioEngine::processDetaching.store(true, std::memory_order_release);
     Entry::RuntimeShapes::managedAlive = false;
     Entry::RuntimeControls::panel.stopping = true;
+    Entry::RuntimeControls::panel.WakeUi();
   }
   if (reason == DLL_PROCESS_ATTACH) {
     // Refuse attachment into sibling non-game helper processes (PlatformProcess.exe,
